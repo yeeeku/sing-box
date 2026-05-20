@@ -71,7 +71,7 @@ func NewOutbound(
 	}
 
 	out := &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeAegis, tag, []string{N.NetworkTCP}, options.DialerOptions),
+		Adapter: outbound.NewAdapterWithDialerOptions(C.TypeAegis, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
 		server:  options.ServerOptions.Build(),
 		logger:  logger,
 
@@ -150,7 +150,43 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	return ac, nil
 }
 
-// ListenPacket: Aegis-Stream is TCP-only.
+// ListenPacket implements the UDP-over-TCP path. Opens a fresh TLS + Aegis
+// session, sends a UdpAssociate frame (instead of Connect), and returns
+// a net.PacketConn that wraps every datagram in a FrameUdpData on the
+// underlying Aegis stream.
+//
+// `destination` here is just used by upstream routing/metadata; each UDP
+// packet's actual destination is encoded inside its UdpData frame.
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	return nil, os.ErrInvalid
+	ctx, metadata := adapter.ExtendContext(ctx)
+	metadata.Outbound = h.Tag()
+	metadata.Destination = destination
+
+	h.logger.InfoContext(ctx, "outbound UDP (UoT) to ", destination)
+
+	tlsConn, err := h.dialer.DialTLSContext(ctx, h.server)
+	if err != nil {
+		return nil, E.Cause(err, "aegis: dial tls (udp)")
+	}
+
+	ephSk, _, err := GenerateEphemeralKeypair()
+	if err != nil {
+		tlsConn.Close()
+		return nil, E.Cause(err, "aegis: gen ephemeral (udp)")
+	}
+
+	cfg := ClientConfig{
+		EphSk:      ephSk,
+		ServerPub:  h.serverPub,
+		UserSecret: DeriveUserSecret(h.password),
+		Host:       h.host,
+		Path:       h.path,
+	}
+
+	pc, err := OpenUDP(tlsConn, cfg)
+	if err != nil {
+		tlsConn.Close()
+		return nil, err
+	}
+	return pc, nil
 }
