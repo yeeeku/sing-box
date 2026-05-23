@@ -14,6 +14,7 @@ import (
 	"encoding/base64"
 	"net"
 	"os"
+	"sync"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -41,6 +42,10 @@ type Outbound struct {
 	serverPub [32]byte
 	host      string
 	path      string
+	mux       bool // v2 multiplexing
+
+	muxPoolOnce sync.Once
+	muxPool     *MuxPool
 
 	logger log.ContextLogger
 }
@@ -78,6 +83,7 @@ func NewOutbound(
 		password: options.Password,
 		host:     options.Host,
 		path:     options.Path,
+		mux:      options.Mux,
 	}
 	copy(out.serverPub[:], pubBytes)
 	if out.host == "" {
@@ -106,9 +112,9 @@ func NewOutbound(
 	return out, nil
 }
 
-// DialContext is the sing-box outbound entry point. It dials the underlying
-// TLS connection, runs the Aegis handshake + Connect frame, and returns a
-// net.Conn that surfaces the (decrypted) payload bytes.
+// DialContext is the sing-box outbound entry point.
+//   mux=true  -> get a MuxConn from the pool, OpenStream there.
+//   mux=false -> one TLS+Aegis conn per stream (v1 path).
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	if N.NetworkName(network) != N.NetworkTCP {
 		return nil, os.ErrInvalid
@@ -120,34 +126,73 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 
 	h.logger.InfoContext(ctx, "outbound connection to ", destination)
 
+	if h.mux {
+		mc, err := h.getMuxPool().GetConn()
+		if err != nil {
+			return nil, E.Cause(err, "aegis mux: get conn")
+		}
+		return mc.OpenStream(destination.AddrString(), destination.Port)
+	}
+
 	tlsConn, err := h.dialer.DialTLSContext(ctx, h.server)
 	if err != nil {
 		return nil, E.Cause(err, "aegis: dial tls")
 	}
 
-	ephSk, _, err := GenerateEphemeralKeypair()
+	cfg, err := h.buildClientConfig()
 	if err != nil {
 		tlsConn.Close()
-		return nil, E.Cause(err, "aegis: gen ephemeral")
+		return nil, err
 	}
 
-	cfg := ClientConfig{
-		EphSk:      ephSk,
-		ServerPub:  h.serverPub,
-		UserSecret: DeriveUserSecret(h.password),
-		Host:       h.host,
-		Path:       h.path,
-	}
-
-	targetHost := destination.AddrString()
-	targetPort := destination.Port
-
-	ac, err := Open(tlsConn, cfg, targetHost, targetPort)
+	ac, err := Open(tlsConn, cfg, destination.AddrString(), destination.Port)
 	if err != nil {
 		tlsConn.Close()
 		return nil, err
 	}
 	return ac, nil
+}
+
+// buildClientConfig generates a fresh ephemeral keypair and returns a
+// ClientConfig (shared by v1 Dial/ListenPacket and the mux pool factory).
+func (h *Outbound) buildClientConfig() (ClientConfig, error) {
+	ephSk, _, err := GenerateEphemeralKeypair()
+	if err != nil {
+		return ClientConfig{}, E.Cause(err, "aegis: gen ephemeral")
+	}
+	return ClientConfig{
+		EphSk:      ephSk,
+		ServerPub:  h.serverPub,
+		UserSecret: DeriveUserSecret(h.password),
+		Host:       h.host,
+		Path:       h.path,
+	}, nil
+}
+
+// getMuxPool returns the lazily-created MuxPool. Factory closure dials
+// TCP+TLS+Aegis handshake on demand.
+func (h *Outbound) getMuxPool() *MuxPool {
+	h.muxPoolOnce.Do(func() {
+		h.muxPool = NewMuxPool(func() (*MuxConn, error) {
+			ctx := context.Background()
+			tlsConn, err := h.dialer.DialTLSContext(ctx, h.server)
+			if err != nil {
+				return nil, E.Cause(err, "aegis mux factory: dial tls")
+			}
+			cfg, err := h.buildClientConfig()
+			if err != nil {
+				tlsConn.Close()
+				return nil, err
+			}
+			mc, err := NewMuxConn(tlsConn, cfg)
+			if err != nil {
+				tlsConn.Close()
+				return nil, err
+			}
+			return mc, nil
+		})
+	})
+	return h.muxPool
 }
 
 // ListenPacket implements the UDP-over-TCP path. Opens a fresh TLS + Aegis
@@ -164,23 +209,23 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 
 	h.logger.InfoContext(ctx, "outbound UDP (UoT) to ", destination)
 
+	if h.mux {
+		mc, err := h.getMuxPool().GetConn()
+		if err != nil {
+			return nil, E.Cause(err, "aegis mux: get conn (udp)")
+		}
+		return mc.OpenPacketConn()
+	}
+
 	tlsConn, err := h.dialer.DialTLSContext(ctx, h.server)
 	if err != nil {
 		return nil, E.Cause(err, "aegis: dial tls (udp)")
 	}
 
-	ephSk, _, err := GenerateEphemeralKeypair()
+	cfg, err := h.buildClientConfig()
 	if err != nil {
 		tlsConn.Close()
-		return nil, E.Cause(err, "aegis: gen ephemeral (udp)")
-	}
-
-	cfg := ClientConfig{
-		EphSk:      ephSk,
-		ServerPub:  h.serverPub,
-		UserSecret: DeriveUserSecret(h.password),
-		Host:       h.host,
-		Path:       h.path,
+		return nil, err
 	}
 
 	pc, err := OpenUDP(tlsConn, cfg)
